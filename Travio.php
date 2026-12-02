@@ -416,7 +416,7 @@ class Travio extends Module
 				throw new \Exception('Invalid poi id');
 		}
 
-		$cacheKey = 'd' . $geoId . '-' . $search_type . '-' . $service_type . '-' . ($poi ? $poi['type'] . '-' . $poi['id'] . '-' : '') . date('Y-m-d');
+		$cacheKey = 'd2-' . $geoId . '-' . $search_type . '-' . $service_type . '-' . ($poi ? $poi['type'] . '-' . $poi['id'] . '-' : '') . date('Y-m-d');
 		[$dates, $airports, $ports] = $cache->get('travio.checkin.' . $cacheKey, function (\Symfony\Contracts\Cache\ItemInterface $item) use ($geoId, $search_type, $service_type, $poi) {
 			$item->expiresAfter(3600 * 24);
 			$item->tag('travio.dates');
@@ -466,53 +466,53 @@ class Travio extends Module
 				$totalMaxDate = null;
 				$list = [];
 
-				if (!$el['has_suppliers'] or ($service_type ?? 'hotels') !== 'hotels') {
-					$where = [
-						'join_geo' => $el['id'],
-						'visible' => 1,
-						'max_date' => ['>=', date('Y-m-d')],
-					];
-					if ($service_type)
-						$where['type'] = TravioClient::getServiceTypeId($service_type);
+				// The own services' dates, always: where the destination also has supplier hotels they are merged
+				// below with the suppliers' calendar, or dropped when that calendar is open
+				$where = [
+					'join_geo' => $el['id'],
+					'visible' => 1,
+					'max_date' => ['>=', date('Y-m-d')],
+				];
+				if ($service_type)
+					$where['type'] = TravioClient::getServiceTypeId($service_type);
 
-					$services = $this->model->all('TravioService', $where, [
-						'joins' => [
-							'travio_services_geo' => [
-								'on' => ['id' => 'service'],
-								'fields' => ['geo' => 'join_geo'],
-							],
+				$services = $this->model->all('TravioService', $where, [
+					'joins' => [
+						'travio_services_geo' => [
+							'on' => ['id' => 'service'],
+							'fields' => ['geo' => 'join_geo'],
 						],
-					]);
+					],
+				]);
 
-					foreach ($services as $service) {
-						if ($service['min_date']) {
-							$minDate = date_create($service['min_date']);
-							if ($minDate < $today)
-								$minDate = $today;
+				foreach ($services as $service) {
+					if ($service['min_date']) {
+						$minDate = date_create($service['min_date']);
+						if ($minDate < $today)
+							$minDate = $today;
 
-							if ($totalMinDate === null or $minDate < $totalMinDate)
-								$totalMinDate = $minDate;
+						if ($totalMinDate === null or $minDate < $totalMinDate)
+							$totalMinDate = $minDate;
 
-							if ($service['max_date']) {
-								$maxDate = date_create($service['max_date']);
-								if ($totalMaxDate === null or $maxDate > $totalMaxDate)
-									$totalMaxDate = $maxDate;
-							}
+						if ($service['max_date']) {
+							$maxDate = date_create($service['max_date']);
+							if ($totalMaxDate === null or $maxDate > $totalMaxDate)
+								$totalMaxDate = $maxDate;
 						}
-
-						$checkin_dates = $service->getCheckinDates();
-						if (count($checkin_dates) > 0)
-							$list = array_merge($list, $checkin_dates);
 					}
 
-					if ($totalMinDate and $totalMaxDate) {
-						$dates['min'] = $totalMinDate->format('Y-m-d');
-						$dates['max'] = $totalMaxDate->format('Y-m-d');
-					}
-
-					if ($list)
-						$dates['list'] = array_values(array_unique($list));
+					$checkin_dates = $service->getCheckinDates();
+					if (count($checkin_dates) > 0)
+						$list = array_merge($list, $checkin_dates);
 				}
+
+				if ($totalMinDate and $totalMaxDate) {
+					$dates['min'] = $totalMinDate->format('Y-m-d');
+					$dates['max'] = $totalMaxDate->format('Y-m-d');
+				}
+
+				if ($list)
+					$dates['list'] = array_values(array_unique($list));
 			}
 
 			$airports = $db->query('SELECT a.id, a.code, a.name FROM travio_packages_departures d INNER JOIN travio_packages_departures_routes r ON r.departure = d.id INNER JOIN travio_packages_geo g ON g.package = d.package INNER JOIN travio_packages p ON p.id = d.package AND p.visible = 1 INNER JOIN travio_airports a ON a.id = r.departure_airport WHERE g.geo = ' . $geoId . ' AND d.`date`>\'' . date('Y-m-d') . '\' GROUP BY r.departure_airport ORDER BY a.code')->fetchAll();
@@ -520,6 +520,18 @@ class Travio extends Module
 
 			return [$dates, $airports, $ports];
 		});
+
+		// A destination with supplier hotels: their calendar (outside the daily cache above, it has its own), merged
+		// with the own dates; an open one leaves every date selectable, as it always was for these destinations
+		if ($search_type !== 'packages' and ($service_type ?? 'hotels') === 'hotels') {
+			$geo = $this->model->one('TravioGeo', $geoId);
+			if ($geo['has_suppliers']) {
+				$external = $this->getSupplierDates('checkin', ['geo' => $geoId]);
+				$dates = $external === null
+					? ['min' => date('Y-m-d')]
+					: ['min' => date('Y-m-d'), 'list' => $this->mergeDates($dates['list'] ?? [], $external)];
+			}
+		}
 
 		return [
 			'dates' => $dates,
@@ -588,7 +600,12 @@ class Travio extends Module
 		} else {
 			$geo = $this->model->one('TravioGeo', $geoId);
 
-			if ($geo['has_suppliers'] and ($service_type ?? 'hotels') === 'hotels') {
+			// Supplier hotels in the destination: their calendar, null when it is open
+			$external = [];
+			if ($geo['has_suppliers'] and ($service_type ?? 'hotels') === 'hotels')
+				$external = $this->getSupplierDates('checkout', ['geo' => $geoId], $checkin);
+
+			if ($external === null) {
 				$open = true;
 			} else {
 				$where = [
@@ -621,6 +638,9 @@ class Travio extends Module
 							$dates[] = $co['date'];
 					}
 				}
+
+				if ($external)
+					$dates = $this->mergeDates($dates, $external);
 			}
 		}
 
@@ -729,6 +749,17 @@ class Travio extends Module
 			return [$dates, $airports, $ports];
 		});
 
+		// A service sold by external suppliers too (or an external hotel): their calendar, merged with the own dates;
+		// an open one leaves every date selectable, as it always was for these services
+		if ($search_type !== 'packages') {
+			$el = $this->model->one('TravioService', ['travio' => $serviceId]);
+			if ($el and $el['has_suppliers']) {
+				$external = $this->getSupplierDates('checkin', $this->supplierCalendarTarget($serviceId));
+				if ($external !== null)
+					$dates = ['min' => date('Y-m-d'), 'list' => $this->mergeDates($el->getCheckinDates(), $external)];
+			}
+		}
+
 		return [
 			'dates' => $dates,
 			'airports' => $airports,
@@ -779,10 +810,12 @@ class Travio extends Module
 					$dates[] = $checkout_date;
 			}
 		} else {
-			if ($el['has_suppliers'])
-				$open = true;
+			$external = $el['has_suppliers'] ? $this->getSupplierDates('checkout', $this->supplierCalendarTarget($serviceId), $checkin) : [];
+
+			if ($external === null)
+				$open = true; // The suppliers' calendar is open
 			else
-				$dates = $el->getCheckoutDates($checkin);
+				$dates = $this->mergeDates($el->getCheckoutDates($checkin), $external);
 		}
 
 		return [
@@ -1024,6 +1057,87 @@ class Travio extends Module
 			'dates' => array_unique($dates),
 			'open' => $open,
 		];
+	}
+
+	/* External suppliers calendar */
+
+	/**
+	 * The dates on which the external suppliers sell the hotels of a destination, of an own service or of an external
+	 * hotel (Travio API `POST /tools/calendar`): the check-ins, or the check-outs of a check-in. Only the suppliers'
+	 * dates: the own services' ones are in `travio_services_dates`, the caller merges the two.
+	 *
+	 * Returns null when the calendar is open (every date must stay selectable): no supplier is involved, one of them
+	 * publishes no calendar, or the API cannot be reached. It is a hint built from the suppliers' catalogs, the search
+	 * stays the truth, so a failure never blocks the date picker.
+	 *
+	 * Cached on its own, shorter than the own dates (the suppliers refresh their calendars during the day): a known
+	 * calendar for 3 hours, an open one for 15 minutes (it may be a passing failure on Travio's side), an unreachable
+	 * API for 5.
+	 *
+	 * @param string $type 'checkin' | 'checkout'
+	 * @param array $target ['geo' => int] | ['service' => int] | ['hotel_reference' => string]
+	 * @param \DateTime|null $checkin required for the check-outs
+	 * @return string[]|null
+	 */
+	public function getSupplierDates(string $type, array $target, ?\DateTime $checkin = null): ?array
+	{
+		if (!in_array($type, ['checkin', 'checkout']))
+			throw new \Exception('Invalid calendar type');
+		if (count($target) !== 1 or !in_array(key($target), ['geo', 'service', 'hotel_reference']))
+			throw new \Exception('Invalid calendar target');
+		if ($type === 'checkout' and !$checkin)
+			throw new \Exception('Missing check-in date');
+
+		$payload = ['type' => $type, ...$target];
+		if ($type === 'checkout')
+			$payload['checkin'] = $checkin->format('Y-m-d');
+
+		$cache = Cache::getCacheAdapter();
+
+		$cacheKey = 'travio.supplier-dates.' . $type . '.' . key($target) . '.' . current($target) . ($type === 'checkout' ? '.' . $payload['checkin'] : '');
+		$calendar = $cache->get($cacheKey, function (\Symfony\Contracts\Cache\ItemInterface $item) use ($payload) {
+			$item->tag('travio.supplier-dates');
+
+			try {
+				$response = TravioClient::request('POST', 'tools/calendar', $payload);
+			} catch (\Throwable $e) {
+				$item->expiresAfter(300);
+				return ['open' => true, 'dates' => []];
+			}
+
+			if (!isset($response['open']) or $response['open'] or !is_array($response['dates'] ?? null)) {
+				$item->expiresAfter(900);
+				return ['open' => true, 'dates' => []];
+			}
+
+			$item->expiresAfter(3600 * 3);
+			return [
+				'open' => false,
+				'dates' => array_values(array_filter($response['dates'], fn($date) => (is_string($date) and preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)))),
+			];
+		});
+
+		return $calendar['open'] ? null : $calendar['dates'];
+	}
+
+	/**
+	 * What to ask the suppliers' calendar for a service of the site: an own Travio service by its id, an external
+	 * hotel (`TR<id>`) by its reference
+	 */
+	private function supplierCalendarTarget(string $serviceId): array
+	{
+		return is_numeric($serviceId) ? ['service' => (int)$serviceId] : ['hotel_reference' => $serviceId];
+	}
+
+	/**
+	 * @param string[] ...$lists
+	 * @return string[] the dates of every list, sorted, without duplicates
+	 */
+	private function mergeDates(array ...$lists): array
+	{
+		$dates = array_values(array_unique(array_merge(...array_map('array_values', $lists))));
+		sort($dates);
+		return $dates;
 	}
 
 	/* Photo caching methods */
